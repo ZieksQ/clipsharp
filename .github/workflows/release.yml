@@ -91,6 +91,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
+          Depends: libsqlite3-0
           Recommends: wl-clipboard | xclip
           Maintainer: ClipSharp Maintainers
           Description: Linux clipboard manager backend built with .NET Native AOT and SQLite
@@ -111,6 +112,7 @@ jobs:
           Summary:        Linux clipboard manager backend built with .NET Native AOT and SQLite
           License:        MIT
           BuildArch:      x86_64
+          Requires:       sqlite-libs
 
           %description
           A Linux clipboard manager backend built with .NET Native AOT and SQLite.

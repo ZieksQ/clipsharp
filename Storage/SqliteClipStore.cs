@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using ClipSharp.Models;
@@ -28,6 +29,25 @@ public sealed class SqliteClipStore : IClipStore
     private readonly ClipOptions _options;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private bool _initialized;
+
+    static SqliteClipStore()
+    {
+        NativeLibrary.SetDllImportResolver(
+            typeof(SQLitePCL.SQLite3Provider_sqlite3).Assembly,
+            static (libraryName, assembly, searchPath) =>
+            {
+                if (OperatingSystem.IsLinux() &&
+                    string.Equals(libraryName, "sqlite3", StringComparison.Ordinal) &&
+                    NativeLibrary.TryLoad("libsqlite3.so.0", assembly, searchPath, out var handle))
+                {
+                    return handle;
+                }
+
+                return IntPtr.Zero;
+            });
+
+        SQLitePCL.Batteries_V2.Init();
+    }
 
     public SqliteClipStore(ClipOptions options)
     {
