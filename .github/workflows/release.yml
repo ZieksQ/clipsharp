@@ -40,24 +40,35 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Native AOT and packaging tools
+      - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang zlib1g-dev rpm
+          sudo apt-get install -y rpm
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Publish Native AOT (linux-x64)
+      - name: Publish Native AOT (linux-x64 in Fedora baseline container)
         run: |
-          dotnet publish clipsharp.csproj \
-            -c Release \
-            -r linux-x64 \
-            -p:IlcInstructionSet=base \
-            -p:Version=${{ steps.meta.outputs.version }} \
-            -o ./dist/linux-x64
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            -e VERSION="${{ steps.meta.outputs.version }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            fedora:latest \
+            bash -euo pipefail -c '
+              dnf install -y dotnet-sdk-10.0 clang zlib-devel binutils
+              dotnet publish clipsharp.csproj \
+                -c Release \
+                -r linux-x64 \
+                -p:IlcInstructionSet=base \
+                -p:Version="${VERSION}" \
+                -o ./dist/linux-x64
+              readelf -n ./dist/linux-x64/clipsharp
+              if readelf -n ./dist/linux-x64/clipsharp | grep -qE "x86-64-v[234]"; then
+                echo "Error: Binary requires CPU ISA higher than x86-64-baseline" >&2
+                exit 1
+              fi
+              chown -R "${HOST_UID}:${HOST_GID}" ./dist ./obj ./bin
+            '
 
       - name: Create global .tar.gz archive
         run: |
