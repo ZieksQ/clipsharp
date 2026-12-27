@@ -102,6 +102,48 @@ public sealed class DaemonIpcTests : IDisposable
         Assert.False(File.Exists(_socketPath));
     }
 
+    [Fact]
+    public async Task WatcherDrivenCapture_PersistsNewClipsAndSkipsSensitiveItems()
+    {
+        var options = new ClipOptions
+        {
+            DatabasePath = _dbPath,
+            SocketPath = _socketPath,
+        };
+        var store = new SqliteClipStore(options);
+        var clipboard = new WatchingFakeClipboardBackend();
+        var server = new DaemonServer(options, store, clipboard);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var serverTask = server.RunAsync(cts.Token);
+        await WaitForSocketAsync(_socketPath, cts.Token);
+
+        // 1. Sensitive item should be ignored
+        await clipboard.TriggerChangeAsync(new ClipboardPayload(
+            ClipSharp.Classification.ClipFilter.KdePasswordManagerHintMime,
+            [],
+            ["text/plain", ClipSharp.Classification.ClipFilter.KdePasswordManagerHintMime]));
+
+        // 2. Normal item should be captured
+        await clipboard.TriggerChangeAsync(new ClipboardPayload(
+            "text/plain",
+            Encoding.UTF8.GetBytes("captured via watcher"),
+            ["text/plain"]));
+
+        // 3. Duplicate item should not create a second entry
+        await clipboard.TriggerChangeAsync(new ClipboardPayload(
+            "text/plain",
+            Encoding.UTF8.GetBytes("captured via watcher"),
+            ["text/plain"]));
+
+        var stored = await store.ListAsync(ct: cts.Token);
+        Assert.Single(stored);
+        Assert.Equal("captured via watcher", Encoding.UTF8.GetString(stored[0].Content));
+
+        await cts.CancelAsync();
+        await serverTask;
+    }
+
     private static async Task WaitForSocketAsync(string socketPath, CancellationToken ct)
     {
         for (var i = 0; i < 100; i++)
@@ -131,6 +173,42 @@ public sealed class DaemonIpcTests : IDisposable
             LastWrittenMime = mime;
             LastWrittenContent = content;
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class WatchingFakeClipboardBackend : IClipboardBackend, IClipboardWatcher
+    {
+        private ClipboardPayload? _current;
+        private Func<Task>? _onChanged;
+
+        public string Name => "watching-fake";
+
+        public Task<ClipboardPayload?> ReadAsync(CancellationToken ct = default) =>
+            Task.FromResult(_current);
+
+        public Task WriteAsync(string mime, byte[] content, CancellationToken ct = default) =>
+            Task.CompletedTask;
+
+        public async Task WatchAsync(Func<Task> onChanged, CancellationToken ct = default)
+        {
+            _onChanged = onChanged;
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+
+        public async Task TriggerChangeAsync(ClipboardPayload payload)
+        {
+            _current = payload;
+            for (var i = 0; i < 50 && _onChanged is null; i++)
+            {
+                await Task.Delay(10);
+            }
+
+            if (_onChanged is null)
+            {
+                throw new InvalidOperationException("Watcher did not register in time.");
+            }
+
+            await _onChanged();
         }
     }
 }

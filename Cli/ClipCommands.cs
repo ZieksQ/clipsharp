@@ -46,12 +46,31 @@ public static class ClipCommands
 
     private static Command BuildDaemonCommand()
     {
+        var backendOpt = new Option<string>("--backend")
+        {
+            Description = "Clipboard backend to use (auto, wayland, x11, noop)",
+            DefaultValueFactory = _ => "auto",
+        };
+
         var cmd = new Command("daemon", "Run the background clipboard daemon");
+        cmd.Options.Add(backendOpt);
         cmd.SetAction(async (parseResult, ct) =>
         {
             var options = CreateOptions(parseResult);
+            var backendName = parseResult.GetValue(backendOpt);
             var store = new SqliteClipStore(options);
-            var clipboard = ExternalClipboardBackend.Detect();
+
+            IClipboardBackend clipboard;
+            try
+            {
+                clipboard = ClipboardBackendFactory.Detect(backendName, options.PollInterval);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+
             var server = new DaemonServer(options, store, clipboard);
 
             Console.WriteLine($"clipsharp daemon listening on {options.SocketPath} (backend: {clipboard.Name})");
@@ -308,7 +327,7 @@ public static class ClipCommands
                         return IpcResponse.Failure($"Clip {id} not found.");
                     }
 
-                    var backend = ExternalClipboardBackend.Detect();
+                    var backend = ClipboardBackendFactory.Detect();
                     await backend.WriteAsync(clip.Mime, clip.Content, ct);
                     return IpcResponse.Success(clip: ClipSummaryDto.FromClip(clip));
                 },

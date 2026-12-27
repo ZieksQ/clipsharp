@@ -19,6 +19,14 @@ public interface IClipboardBackend
 }
 
 /// <summary>
+/// Optional event-driven watcher for backends that can block until clipboard ownership changes.
+/// </summary>
+public interface IClipboardWatcher
+{
+    Task WatchAsync(Func<Task> onChanged, CancellationToken ct = default);
+}
+
+/// <summary>
 /// Fallback clipboard backend for headless environments or when no clipboard tool is available.
 /// </summary>
 public sealed class NoopClipboardBackend : IClipboardBackend

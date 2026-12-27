@@ -38,9 +38,12 @@ public sealed class DaemonServer
         try
         {
             var acceptTask = AcceptLoopAsync(listener, ct);
-            var watchTask = _clipboard is NoopClipboardBackend
-                ? Task.CompletedTask
-                : WatchClipboardLoopAsync(ct);
+            var watchTask = _clipboard switch
+            {
+                NoopClipboardBackend => Task.CompletedTask,
+                IClipboardWatcher watcher => WatchWithBackendAsync(watcher, ct),
+                _ => WatchClipboardLoopAsync(ct),
+            };
 
             await Task.WhenAll(acceptTask, watchTask);
         }
@@ -197,41 +200,58 @@ public sealed class DaemonServer
         return IpcResponse.Success(clip: ClipSummaryDto.FromClip(clip));
     }
 
+    private async Task WatchWithBackendAsync(IClipboardWatcher watcher, CancellationToken ct)
+    {
+        try
+        {
+            await watcher.WatchAsync(() => CaptureOnceAsync(ct), ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal shutdown
+        }
+    }
+
     private async Task WatchClipboardLoopAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(_options.PollInterval);
         while (await timer.WaitForNextTickAsync(ct))
         {
-            try
-            {
-                var payload = await _clipboard.ReadAsync(ct);
-                if (payload is null)
-                {
-                    continue;
-                }
+            await CaptureOnceAsync(ct);
+        }
+    }
 
-                if (ClipFilter.ShouldIgnore(payload.AvailableMimes, payload.Content, _options.MaxItemBytes))
-                {
-                    continue;
-                }
-
-                var hash = ComputePayloadHash(payload.Mime, payload.Content);
-                if (string.Equals(hash, _lastObservedHash, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                _lastObservedHash = hash;
-                await _store.AddAsync(payload.Mime, payload.Content, ClipKind.Text, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    private async Task CaptureOnceAsync(CancellationToken ct)
+    {
+        try
+        {
+            var payload = await _clipboard.ReadAsync(ct);
+            if (payload is null)
             {
-                break;
+                return;
             }
-            catch
+
+            if (ClipFilter.ShouldIgnore(payload.AvailableMimes, payload.Content, _options.MaxItemBytes))
             {
-                // Keep daemon alive if a transient clipboard read fails.
+                return;
             }
+
+            var hash = ComputePayloadHash(payload.Mime, payload.Content);
+            if (string.Equals(hash, _lastObservedHash, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _lastObservedHash = hash;
+            await _store.AddAsync(payload.Mime, payload.Content, ClipKind.Text, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keep daemon alive if a transient clipboard read fails.
         }
     }
 
