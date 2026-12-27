@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Test
+        run: dotnet test tests/ClipSharp.Tests/ClipSharp.Tests.csproj --configuration Release
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Extract version
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Native AOT and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev rpm
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish Native AOT (linux-x64)
+        run: |
+          dotnet publish clipsharp.csproj \
+            -c Release \
+            -r linux-x64 \
+            -p:Version=${{ steps.meta.outputs.version }} \
+            -o ./dist/linux-x64
+
+      - name: Create global .tar.gz archive
+        run: |
+          mkdir -p ./artifacts ./stage-tar
+          cp ./dist/linux-x64/clipsharp ./stage-tar/clipsharp
+          cp ./README.md ./stage-tar/README.md
+          chmod 755 ./stage-tar/clipsharp
+          tar -C ./stage-tar -czf "./artifacts/clipsharp-${{ steps.meta.outputs.version }}-linux-x64.tar.gz" clipsharp README.md
+
+      - name: Create Debian/Ubuntu .deb package
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          PKG_DIR="./stage-deb"
+          mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/usr/bin"
+          cp ./dist/linux-x64/clipsharp "${PKG_DIR}/usr/bin/clipsharp"
+          chmod 755 "${PKG_DIR}/usr/bin/clipsharp"
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: clipsharp
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Recommends: wl-clipboard | xclip
+          Maintainer: ClipSharp Maintainers
+          Description: Linux clipboard manager backend built with .NET Native AOT and SQLite
+          EOF
+          dpkg-deb --build --root-owner-group "${PKG_DIR}" "./artifacts/clipsharp_${VERSION}_amd64.deb"
+
+      - name: Create Fedora/RHEL .rpm package
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          RPM_VERSION="${VERSION//-/.}"
+          RPM_TOP="$(pwd)/stage-rpm"
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cp ./dist/linux-x64/clipsharp "${RPM_TOP}/SOURCES/clipsharp"
+          cat > "${RPM_TOP}/SPECS/clipsharp.spec" <<EOF
+          Name:           clipsharp
+          Version:        ${RPM_VERSION}
+          Release:        1%{?dist}
+          Summary:        Linux clipboard manager backend built with .NET Native AOT and SQLite
+          License:        MIT
+          BuildArch:      x86_64
+
+          %description
+          A Linux clipboard manager backend built with .NET Native AOT and SQLite.
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          install -m 755 %{_sourcedir}/clipsharp %{buildroot}/usr/bin/clipsharp
+
+          %files
+          /usr/bin/clipsharp
+          EOF
+          rpmbuild --define "_topdir ${RPM_TOP}" -bb "${RPM_TOP}/SPECS/clipsharp.spec"
+          cp "${RPM_TOP}"/RPMS/x86_64/*.rpm "./artifacts/clipsharp-${VERSION}-1.x86_64.rpm"
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd ./artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            artifacts/*

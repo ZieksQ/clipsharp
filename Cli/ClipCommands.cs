@@ -40,6 +40,7 @@ public static class ClipCommands
         root.Subcommands.Add(BuildCopyCommand());
         root.Subcommands.Add(BuildDeleteCommand());
         root.Subcommands.Add(BuildClearCommand());
+        root.Subcommands.Add(BuildServiceCommand());
 
         return root;
     }
@@ -414,6 +415,96 @@ public static class ClipCommands
         });
 
         return cmd;
+    }
+
+    private static Command BuildServiceCommand()
+    {
+        var serviceCmd = new Command("service", "Manage the systemd --user daemon service");
+
+        var execOpt = new Option<string?>("--exec")
+        {
+            Description = "Path to the clipsharp executable (defaults to current binary)",
+        };
+        var backendOpt = new Option<string?>("--backend")
+        {
+            Description = "Clipboard backend for the service (auto, wayland, x11, noop)",
+        };
+        var noEnableOpt = new Option<bool>("--no-enable")
+        {
+            Description = "Write unit file and reload systemd without enabling/starting it",
+        };
+
+        var installCmd = new Command("install", "Install ~/.config/systemd/user/clipsharp.service");
+        installCmd.Options.Add(execOpt);
+        installCmd.Options.Add(backendOpt);
+        installCmd.Options.Add(noEnableOpt);
+        installCmd.SetAction(async (parseResult, ct) =>
+        {
+            var execPath = parseResult.GetValue(execOpt) ?? Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(execPath))
+            {
+                Console.Error.WriteLine("Could not determine executable path. Pass --exec <path>.");
+                return 1;
+            }
+
+            var dbPath = parseResult.GetValue(DbOption);
+            var socketPath = parseResult.GetValue(SocketOption);
+            var backend = parseResult.GetValue(backendOpt);
+            var enableNow = !parseResult.GetValue(noEnableOpt);
+
+            var manager = new SystemdServiceManager();
+            try
+            {
+                await manager.InstallAsync(
+                    Path.GetFullPath(execPath),
+                    dbPath,
+                    socketPath,
+                    backend,
+                    enableNow: enableNow,
+                    runSystemctl: true,
+                    ct);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+
+            Console.WriteLine(enableNow
+                ? $"Installed and started {manager.UnitFilePath}"
+                : $"Installed {manager.UnitFilePath}");
+            return 0;
+        });
+
+        var uninstallCmd = new Command("uninstall", "Stop, disable, and remove clipsharp.service");
+        uninstallCmd.SetAction(async (_, ct) =>
+        {
+            var manager = new SystemdServiceManager();
+            var removed = await manager.UninstallAsync(runSystemctl: true, ct);
+            Console.WriteLine(removed
+                ? $"Removed {manager.UnitFilePath}"
+                : $"Service unit not found at {manager.UnitFilePath}");
+            return 0;
+        });
+
+        var statusCmd = new Command("status", "Show systemd --user status for clipsharp.service");
+        statusCmd.SetAction(async (_, ct) =>
+        {
+            var manager = new SystemdServiceManager();
+            var (exists, exitCode, output) = await manager.StatusAsync(ct);
+            Console.WriteLine($"Unit file: {manager.UnitFilePath} ({(exists ? "present" : "missing")})");
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                Console.WriteLine(output);
+            }
+
+            return exitCode;
+        });
+
+        serviceCmd.Subcommands.Add(installCmd);
+        serviceCmd.Subcommands.Add(uninstallCmd);
+        serviceCmd.Subcommands.Add(statusCmd);
+        return serviceCmd;
     }
 
     private static ClipOptions CreateOptions(ParseResult parseResult) =>
