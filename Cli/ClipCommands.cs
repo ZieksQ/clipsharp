@@ -1,0 +1,454 @@
+using System.CommandLine;
+using System.Text;
+using ClipSharp.Classification;
+using ClipSharp.Clipboard;
+using ClipSharp.Daemon;
+using ClipSharp.Ipc;
+using ClipSharp.Models;
+using ClipSharp.Storage;
+
+namespace ClipSharp.Cli;
+
+/// <summary>
+/// Defines System.CommandLine commands and handlers for ClipSharp CLI and daemon modes.
+/// </summary>
+public static class ClipCommands
+{
+    private static readonly Option<string?> DbOption = new("--db")
+    {
+        Description = "Path to the SQLite database file",
+        Recursive = true,
+    };
+
+    private static readonly Option<string?> SocketOption = new("--socket")
+    {
+        Description = "Path to the daemon Unix socket",
+        Recursive = true,
+    };
+
+    public static RootCommand BuildRootCommand()
+    {
+        var root = new RootCommand("ClipSharp — Linux clipboard manager");
+        root.Options.Add(DbOption);
+        root.Options.Add(SocketOption);
+
+        root.Subcommands.Add(BuildDaemonCommand());
+        root.Subcommands.Add(BuildPingCommand());
+        root.Subcommands.Add(BuildAddCommand());
+        root.Subcommands.Add(BuildListCommand());
+        root.Subcommands.Add(BuildSearchCommand());
+        root.Subcommands.Add(BuildCopyCommand());
+        root.Subcommands.Add(BuildDeleteCommand());
+        root.Subcommands.Add(BuildClearCommand());
+
+        return root;
+    }
+
+    private static Command BuildDaemonCommand()
+    {
+        var cmd = new Command("daemon", "Run the background clipboard daemon");
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var store = new SqliteClipStore(options);
+            var clipboard = ExternalClipboardBackend.Detect();
+            var server = new DaemonServer(options, store, clipboard);
+
+            Console.WriteLine($"clipsharp daemon listening on {options.SocketPath} (backend: {clipboard.Name})");
+            await server.RunAsync(ct);
+            return 0;
+        });
+        return cmd;
+    }
+
+    private static Command BuildPingCommand()
+    {
+        var cmd = new Command("ping", "Check if the daemon is running");
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var response = await new IpcClient(options.SocketPath)
+                .TrySendAsync(new IpcRequest { Action = "ping" }, ct);
+
+            if (response is null)
+            {
+                Console.Error.WriteLine($"Daemon is not running (socket: {options.SocketPath}).");
+                return 1;
+            }
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine(response.Error ?? "Unknown error.");
+                return 1;
+            }
+
+            Console.WriteLine(response.Message ?? "pong");
+            return 0;
+        });
+        return cmd;
+    }
+
+    private static Command BuildAddCommand()
+    {
+        var textArg = new Argument<string?>("text")
+        {
+            Description = "Text to store (reads stdin when omitted)",
+            Arity = ArgumentArity.ZeroOrOne,
+        };
+        var mimeOpt = new Option<string>("--mime")
+        {
+            Description = "MIME type of the clip",
+            DefaultValueFactory = _ => "text/plain",
+        };
+        var kindOpt = new Option<string>("--kind")
+        {
+            Description = "Clip kind (text, link, command)",
+            DefaultValueFactory = _ => "text",
+        };
+
+        var cmd = new Command("add", "Store a new clip");
+        cmd.Arguments.Add(textArg);
+        cmd.Options.Add(mimeOpt);
+        cmd.Options.Add(kindOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var text = parseResult.GetValue(textArg);
+            var mime = parseResult.GetValue(mimeOpt) ?? "text/plain";
+            var kindStr = parseResult.GetValue(kindOpt) ?? "text";
+
+            if (!ClipKindExtensions.TryParse(kindStr, out var kind))
+            {
+                Console.Error.WriteLine($"Invalid kind '{kindStr}'. Expected: text, link, command.");
+                return 1;
+            }
+
+            byte[] content;
+            if (text is not null)
+            {
+                content = Encoding.UTF8.GetBytes(text);
+            }
+            else if (Console.IsInputRedirected)
+            {
+                using var ms = new MemoryStream();
+                await Console.OpenStandardInput().CopyToAsync(ms, ct);
+                content = ms.ToArray();
+            }
+            else
+            {
+                Console.Error.WriteLine("Provide text argument or pipe content via stdin.");
+                return 1;
+            }
+
+            if (ClipFilter.ShouldIgnore([mime], content, options.MaxItemBytes))
+            {
+                Console.Error.WriteLine($"Clip ignored (empty or exceeds {options.MaxItemBytes} bytes).");
+                return 1;
+            }
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest
+                {
+                    Action = "add",
+                    Mime = mime,
+                    ContentBase64 = Convert.ToBase64String(content),
+                    Kind = kind.ToDbValue(),
+                },
+                async store =>
+                {
+                    var clip = await store.AddAsync(mime, content, kind, ct);
+                    return IpcResponse.Success(clip: ClipSummaryDto.FromClip(clip));
+                },
+                ct);
+
+            if (!response.Ok || response.Clip is null)
+            {
+                Console.Error.WriteLine(response.Error ?? "Failed to add clip.");
+                return 1;
+            }
+
+            Console.WriteLine($"Stored clip #{response.Clip.Id} ({response.Clip.Kind}, {response.Clip.SizeBytes} bytes)");
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildListCommand()
+    {
+        var kindOpt = new Option<string?>("--kind") { Description = "Filter by kind (text, link, command)" };
+        var limitOpt = new Option<int>("--limit")
+        {
+            Description = "Maximum number of clips to display",
+            DefaultValueFactory = _ => 20,
+        };
+
+        var cmd = new Command("list", "Show clipboard history");
+        cmd.Options.Add(kindOpt);
+        cmd.Options.Add(limitOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var kindStr = parseResult.GetValue(kindOpt);
+            var limit = parseResult.GetValue(limitOpt);
+
+            if (!TryParseOptionalKind(kindStr, out var kindFilter))
+            {
+                Console.Error.WriteLine($"Invalid kind '{kindStr}'. Expected: text, link, command.");
+                return 1;
+            }
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest
+                {
+                    Action = "list",
+                    Kind = kindFilter?.ToDbValue(),
+                    Limit = limit,
+                },
+                async store =>
+                {
+                    var clips = await store.ListAsync(kindFilter, limit, ct);
+                    return IpcResponse.Success(clips: clips.Select(ClipSummaryDto.FromClip).ToList());
+                },
+                ct);
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine(response.Error ?? "Failed to list clips.");
+                return 1;
+            }
+
+            PrintClips(response.Clips ?? []);
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildSearchCommand()
+    {
+        var queryArg = new Argument<string>("query") { Description = "Text to search for" };
+        var kindOpt = new Option<string?>("--kind") { Description = "Filter by kind (text, link, command)" };
+        var limitOpt = new Option<int>("--limit")
+        {
+            Description = "Maximum number of clips to display",
+            DefaultValueFactory = _ => 20,
+        };
+
+        var cmd = new Command("search", "Search stored clips");
+        cmd.Arguments.Add(queryArg);
+        cmd.Options.Add(kindOpt);
+        cmd.Options.Add(limitOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var query = parseResult.GetValue(queryArg)!;
+            var kindStr = parseResult.GetValue(kindOpt);
+            var limit = parseResult.GetValue(limitOpt);
+
+            if (!TryParseOptionalKind(kindStr, out var kindFilter))
+            {
+                Console.Error.WriteLine($"Invalid kind '{kindStr}'. Expected: text, link, command.");
+                return 1;
+            }
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest
+                {
+                    Action = "search",
+                    Query = query,
+                    Kind = kindFilter?.ToDbValue(),
+                    Limit = limit,
+                },
+                async store =>
+                {
+                    var clips = await store.SearchAsync(query, kindFilter, limit, ct);
+                    return IpcResponse.Success(clips: clips.Select(ClipSummaryDto.FromClip).ToList());
+                },
+                ct);
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine(response.Error ?? "Failed to search clips.");
+                return 1;
+            }
+
+            PrintClips(response.Clips ?? []);
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildCopyCommand()
+    {
+        var idArg = new Argument<long>("id") { Description = "Clip ID to restore" };
+        var cmd = new Command("copy", "Restore a clip to the system clipboard");
+        cmd.Arguments.Add(idArg);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var id = parseResult.GetValue(idArg);
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest { Action = "copy", Id = id },
+                async store =>
+                {
+                    var clip = await store.GetByIdAsync(id, ct);
+                    if (clip is null)
+                    {
+                        return IpcResponse.Failure($"Clip {id} not found.");
+                    }
+
+                    var backend = ExternalClipboardBackend.Detect();
+                    await backend.WriteAsync(clip.Mime, clip.Content, ct);
+                    return IpcResponse.Success(clip: ClipSummaryDto.FromClip(clip));
+                },
+                ct);
+
+            if (!response.Ok || response.Clip is null)
+            {
+                Console.Error.WriteLine(response.Error ?? $"Failed to copy clip {id}.");
+                return 1;
+            }
+
+            Console.WriteLine($"Copied clip #{response.Clip.Id} ({response.Clip.SizeBytes} bytes)");
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildDeleteCommand()
+    {
+        var idArg = new Argument<long>("id") { Description = "Clip ID to delete" };
+        var cmd = new Command("delete", "Delete a clip");
+        cmd.Arguments.Add(idArg);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var id = parseResult.GetValue(idArg);
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest { Action = "delete", Id = id },
+                async store =>
+                {
+                    var deleted = await store.DeleteAsync(id, ct);
+                    return deleted
+                        ? IpcResponse.Success(affected: 1)
+                        : IpcResponse.Failure($"Clip {id} not found.");
+                },
+                ct);
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine(response.Error ?? $"Failed to delete clip {id}.");
+                return 1;
+            }
+
+            Console.WriteLine($"Deleted clip #{id}");
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static Command BuildClearCommand()
+    {
+        var allOpt = new Option<bool>("--all") { Description = "Also delete pinned clips" };
+        var cmd = new Command("clear", "Clear clipboard history");
+        cmd.Options.Add(allOpt);
+
+        cmd.SetAction(async (parseResult, ct) =>
+        {
+            var options = CreateOptions(parseResult);
+            var includePinned = parseResult.GetValue(allOpt);
+
+            var response = await ExecuteWithFallbackAsync(
+                options,
+                new IpcRequest { Action = "clear", IncludePinned = includePinned },
+                async store =>
+                {
+                    var count = await store.ClearAsync(includePinned, ct);
+                    return IpcResponse.Success(affected: count);
+                },
+                ct);
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine(response.Error ?? "Failed to clear history.");
+                return 1;
+            }
+
+            Console.WriteLine($"Cleared {response.Affected} clip(s)");
+            return 0;
+        });
+
+        return cmd;
+    }
+
+    private static ClipOptions CreateOptions(ParseResult parseResult) =>
+        ClipOptions.CreateDefault(
+            parseResult.GetValue(DbOption),
+            parseResult.GetValue(SocketOption));
+
+    private static async Task<IpcResponse> ExecuteWithFallbackAsync(
+        ClipOptions options,
+        IpcRequest request,
+        Func<IClipStore, Task<IpcResponse>> directHandler,
+        CancellationToken ct)
+    {
+        var client = new IpcClient(options.SocketPath);
+        var ipcResponse = await client.TrySendAsync(request, ct);
+        if (ipcResponse is not null)
+        {
+            return ipcResponse;
+        }
+
+        var store = new SqliteClipStore(options);
+        return await directHandler(store);
+    }
+
+    private static bool TryParseOptionalKind(string? kindStr, out ClipKind? kind)
+    {
+        if (string.IsNullOrWhiteSpace(kindStr))
+        {
+            kind = null;
+            return true;
+        }
+
+        if (ClipKindExtensions.TryParse(kindStr, out var parsed))
+        {
+            kind = parsed;
+            return true;
+        }
+
+        kind = null;
+        return false;
+    }
+
+    private static void PrintClips(IReadOnlyList<ClipSummaryDto> clips)
+    {
+        if (clips.Count == 0)
+        {
+            Console.WriteLine("No clips found.");
+            return;
+        }
+
+        foreach (var clip in clips)
+        {
+            var pinMarker = clip.Pinned ? "*" : " ";
+            Console.WriteLine($"{clip.Id,4} {pinMarker} [{clip.Kind,-7}] {clip.Preview}");
+        }
+    }
+}
