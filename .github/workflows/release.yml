@@ -55,6 +55,7 @@ jobs:
           dotnet publish clipsharp.csproj \
             -c Release \
             -r linux-x64 \
+            -p:IlcInstructionSet=base \
             -p:Version=${{ steps.meta.outputs.version }} \
             -o ./dist/linux-x64
 
