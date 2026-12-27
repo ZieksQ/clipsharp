@@ -484,3 +484,6 @@ $RECYCLE.BIN/
 # Local AI Context
 CLAUDE.md
 GEMINI.md
+
+# Local example scripts
+examples/clipsharp-fuzzel.sh
