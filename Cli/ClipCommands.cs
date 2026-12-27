@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Text;
+using System.Text.Json;
 using ClipSharp.Classification;
 using ClipSharp.Clipboard;
 using ClipSharp.Daemon;
@@ -26,11 +27,18 @@ public static class ClipCommands
         Recursive = true,
     };
 
+    private static readonly Option<bool> JsonOption = new("--json")
+    {
+        Description = "Output results as JSON",
+        Recursive = true,
+    };
+
     public static RootCommand BuildRootCommand()
     {
         var root = new RootCommand("ClipSharp — Linux clipboard manager");
         root.Options.Add(DbOption);
         root.Options.Add(SocketOption);
+        root.Options.Add(JsonOption);
 
         root.Subcommands.Add(BuildDaemonCommand());
         root.Subcommands.Add(BuildPingCommand());
@@ -88,22 +96,14 @@ public static class ClipCommands
         {
             var options = CreateOptions(parseResult);
             var response = await new IpcClient(options.SocketPath)
-                .TrySendAsync(new IpcRequest { Action = "ping" }, ct);
+                .TrySendAsync(new IpcRequest { Action = "ping" }, ct)
+                ?? IpcResponse.Failure($"Daemon is not running (socket: {options.SocketPath}).");
 
-            if (response is null)
-            {
-                Console.Error.WriteLine($"Daemon is not running (socket: {options.SocketPath}).");
-                return 1;
-            }
-
-            if (!response.Ok)
-            {
-                Console.Error.WriteLine(response.Error ?? "Unknown error.");
-                return 1;
-            }
-
-            Console.WriteLine(response.Message ?? "pong");
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => Console.WriteLine(r.Message ?? "pong"),
+                "Unknown error.");
         });
         return cmd;
     }
@@ -183,14 +183,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok || response.Clip is null)
-            {
-                Console.Error.WriteLine(response.Error ?? "Failed to add clip.");
-                return 1;
-            }
-
-            Console.WriteLine($"Stored clip #{response.Clip.Id} ({response.Clip.Kind}, {response.Clip.SizeBytes} bytes)");
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => Console.WriteLine($"Stored clip #{r.Clip!.Id} ({r.Clip.Kind}, {r.Clip.SizeBytes} bytes)"),
+                "Failed to add clip.");
         });
 
         return cmd;
@@ -236,14 +233,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok)
-            {
-                Console.Error.WriteLine(response.Error ?? "Failed to list clips.");
-                return 1;
-            }
-
-            PrintClips(response.Clips ?? []);
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => PrintClips(r.Clips ?? []),
+                "Failed to list clips.");
         });
 
         return cmd;
@@ -293,14 +287,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok)
-            {
-                Console.Error.WriteLine(response.Error ?? "Failed to search clips.");
-                return 1;
-            }
-
-            PrintClips(response.Clips ?? []);
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => PrintClips(r.Clips ?? []),
+                "Failed to search clips.");
         });
 
         return cmd;
@@ -334,14 +325,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok || response.Clip is null)
-            {
-                Console.Error.WriteLine(response.Error ?? $"Failed to copy clip {id}.");
-                return 1;
-            }
-
-            Console.WriteLine($"Copied clip #{response.Clip.Id} ({response.Clip.SizeBytes} bytes)");
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => Console.WriteLine($"Copied clip #{r.Clip!.Id} ({r.Clip.SizeBytes} bytes)"),
+                $"Failed to copy clip {id}.");
         });
 
         return cmd;
@@ -370,14 +358,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok)
-            {
-                Console.Error.WriteLine(response.Error ?? $"Failed to delete clip {id}.");
-                return 1;
-            }
-
-            Console.WriteLine($"Deleted clip #{id}");
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                _ => Console.WriteLine($"Deleted clip #{id}"),
+                $"Failed to delete clip {id}.");
         });
 
         return cmd;
@@ -404,14 +389,11 @@ public static class ClipCommands
                 },
                 ct);
 
-            if (!response.Ok)
-            {
-                Console.Error.WriteLine(response.Error ?? "Failed to clear history.");
-                return 1;
-            }
-
-            Console.WriteLine($"Cleared {response.Affected} clip(s)");
-            return 0;
+            return WriteResponse(
+                parseResult,
+                response,
+                r => Console.WriteLine($"Cleared {r.Affected} clip(s)"),
+                "Failed to clear history.");
         });
 
         return cmd;
@@ -505,6 +487,28 @@ public static class ClipCommands
         serviceCmd.Subcommands.Add(uninstallCmd);
         serviceCmd.Subcommands.Add(statusCmd);
         return serviceCmd;
+    }
+
+    private static int WriteResponse(
+        ParseResult parseResult,
+        IpcResponse response,
+        Action<IpcResponse> printHuman,
+        string fallbackError)
+    {
+        if (parseResult.GetValue(JsonOption))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(response, IpcJsonContext.Default.IpcResponse));
+            return response.Ok ? 0 : 1;
+        }
+
+        if (!response.Ok)
+        {
+            Console.Error.WriteLine(response.Error ?? fallbackError);
+            return 1;
+        }
+
+        printHuman(response);
+        return 0;
     }
 
     private static ClipOptions CreateOptions(ParseResult parseResult) =>
